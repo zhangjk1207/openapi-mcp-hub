@@ -174,14 +174,18 @@ async def _introspect_pg(pool: Any, schema: str) -> list[TableMeta]:
                 """,
                 f'"{schema}"."{name}"',
             )
+            # 主键列序用 generate_subscripts 取下标：array_position() 是 pg 9.5+ 函数，
+            # pg 9.2 内核（GaussDB 9.1）不存在，注册期内省会直接报函数不存在
             pk = await conn.fetch(
                 """
                 SELECT a.attname
                 FROM pg_index i
                 JOIN pg_attribute a ON a.attrelid = i.indrelid
                      AND a.attnum = ANY(i.indkey)
+                JOIN generate_subscripts(i.indkey, 1) AS k(pos)
+                     ON i.indkey[k.pos] = a.attnum
                 WHERE i.indrelid = $1::regclass AND i.indisprimary
-                ORDER BY array_position(i.indkey, a.attnum)
+                ORDER BY k.pos
                 """,
                 f'"{schema}"."{name}"',
             )
@@ -486,13 +490,19 @@ class DbExecutor:
         assert self._pool is not None
         start = time.monotonic()
         # 行数上界：外层包一层 LIMIT（有界的不仅是返回，还有内存）；
-        # EXPLAIN 返回命令标签非行集，不包直接执行（双方言同构）
+        # EXPLAIN 返回命令标签非行集，不包直接执行（双方言同构）。
+        # pg 老内核（9.2 系 / GaussDB 9.1）不允许 WITH 出现在括号子查询里，
+        # 故 pg 的 CTE 查询改为服务端游标按需取行，同样严格限制行数与客户端内存。
         head = sql.split(None, 1)[0].lstrip("(/").upper()
-        if head != "EXPLAIN":
-            sql = f"SELECT * FROM ({sql}) AS _a2m_sub LIMIT {self.cfg.max_rows + 1}"
+        cap = self.cfg.max_rows + 1
+        cte_on_pg = head == "WITH" and self.dialect != "mysql"
+        if head != "EXPLAIN" and not cte_on_pg:
+            sql = f"SELECT * FROM ({sql}) AS _a2m_sub LIMIT {cap}"
         rows: list[Any]
         if self.dialect == "mysql":
             rows = await self._query_mysql(sql)
+        elif cte_on_pg:
+            rows = await self._query_pg(sql, fetch_limit=cap)
         else:
             rows = await self._query_pg(sql)
         truncated = len(rows) > self.cfg.max_rows
@@ -506,11 +516,17 @@ class DbExecutor:
             }
         )
 
-    async def _query_pg(self, sql: str) -> list[Any]:
+    async def _query_pg(self, sql: str, fetch_limit: int | None = None) -> list[Any]:
+        """pg：READ ONLY 事务兜底；给了 fetch_limit 就走服务端游标按需取行。"""
         async with self._pool.acquire() as conn:
             # READ ONLY 事务：即便语句白名单被绕过，写操作也会被 pg 拒绝
             async with conn.transaction(readonly=True):
-                rows = await conn.fetch(sql)
+                if fetch_limit is None:
+                    rows = await conn.fetch(sql)
+                else:
+                    # 游标只在事务内可用；服务端只吐出前 fetch_limit 行
+                    async with conn.cursor(sql) as cur:
+                        rows = await cur.fetch(fetch_limit)
         return list(rows)
 
     async def _query_mysql(self, sql: str) -> list[Any]:
